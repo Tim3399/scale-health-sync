@@ -1,0 +1,63 @@
+name: ios
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      testflight:
+        description: Upload to TestFlight
+        type: boolean
+        default: true
+  schedule:
+    # TestFlight builds expire after 90 days: rebuild on the 1st of every month.
+    - cron: "17 4 1 * *"
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      BUNDLE_ID: ${{ vars.BUNDLE_ID || 'io.github.tim3399.scalehealthsync' }}
+      DEVELOPMENT_TEAM: ${{ vars.DEVELOPMENT_TEAM }}
+      UPLOAD: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.testflight) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust core → XCFramework + Swift bindings
+        run: scripts/build-xcframework.sh
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build for simulator (no signing)
+        if: env.UPLOAD != 'true'
+        working-directory: ios
+        run: |
+          xcodebuild build -project ScaleHealthSync.xcodeproj -scheme ScaleHealthSync \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive and upload to TestFlight
+        if: env.UPLOAD == 'true'
+        working-directory: ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          test -n "$DEVELOPMENT_TEAM" -a -n "$ASC_KEY_ID" || { echo "::error::Set repo variable DEVELOPMENT_TEAM and secrets ASC_KEY_ID/ASC_ISSUER_ID/ASC_KEY_P8"; exit 1; }
+          KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s' "$ASC_KEY_P8" > "$KEY"
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY"
+                -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          xcodebuild archive -project ScaleHealthSync.xcodeproj -scheme ScaleHealthSync \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} "${AUTH[@]}"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist -exportPath "$RUNNER_TEMP/export" "${AUTH[@]}"

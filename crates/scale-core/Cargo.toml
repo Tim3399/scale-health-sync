@@ -1,0 +1,17 @@
+[package]
+name = "scale-core"
+version = "0.1.0"
+description = "Sans-IO protocol core for Bluetooth body scales (Beurer BF 500 first)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+default = []
+ffi = ["dep:uniffi"]
+
+[dependencies]
+uniffi = { version = "0.33", optional = true }
