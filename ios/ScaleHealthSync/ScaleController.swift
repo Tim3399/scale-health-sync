@@ -110,7 +110,9 @@ final class ScaleController: NSObject, ObservableObject {
 
     private func restartIdleTimer() {
         idleTimer?.invalidate()
-        guard session?.state() == .measuring else { return }
+        // Runs while waiting for the scale: a missing answer (registering/authorizing)
+        // fails the session, silence while measuring ends it normally.
+        guard let state = session?.state(), [.registering, .authorizing, .measuring].contains(state) else { return }
         idleTimer = Timer.scheduledTimer(withTimeInterval: idleSeconds, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let s = self.session else { return }
@@ -125,6 +127,7 @@ final class ScaleController: NSObject, ObservableObject {
         case .registrationFailed(.operationFailed): return "Alle Nutzerplätze der Waage sind belegt."
         case let .registrationFailed(r): return "Registrierung fehlgeschlagen: \(r)"
         case let .malformedPacket(c, d): return "Ungültiges Paket 0x\(String(c, radix: 16)): \(d)"
+        case .timeout: return "Waage antwortet nicht. Waage antippen und nochmal synchronisieren."
         }
     }
 
@@ -147,6 +150,7 @@ final class ScaleController: NSObject, ObservableObject {
                                       newConsentCode: UInt16.random(in: 0...9999))
         session = s
         enqueue(s.onConnected(now: ts, dayOfWeek: weekday))
+        restartIdleTimer()
     }
 }
 

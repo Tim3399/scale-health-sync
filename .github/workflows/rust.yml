@@ -12,5 +12,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - run: cargo clippy -p scale-core --all-features -- -D warnings
+      - run: cargo clippy -p scale-core --all-features --all-targets -- -D warnings
       - run: cargo test -p scale-core
+      - run: cargo doc -p scale-core --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings

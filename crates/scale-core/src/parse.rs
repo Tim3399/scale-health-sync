@@ -59,17 +59,28 @@ fn days_in_month(year: u16, month: u8) -> u8 {
     }
 }
 
-/// Decoded Weight ScaleReading (0x2A9D).
+/// Raw value the Weight Scale / Body Composition specs reserve for "Measurement
+/// Unsuccessful" in the weight and body-fat fields.
+pub const MEASUREMENT_UNSUCCESSFUL: u16 = 0xFFFF;
+
+/// Decoded Weight Measurement (0x2A9D).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeightPacket {
+    /// Weight in kg; 0.0 when [`Self::unsuccessful`] is set.
     pub weight_kg: f64,
+    /// The scale reported "Measurement Unsuccessful" (raw weight 0xFFFF).
+    pub unsuccessful: bool,
+    /// Time stamp from the scale (local time), if present and valid.
     pub timestamp: Option<ScaleDateTime>,
+    /// UDS user slot the reading belongs to.
     pub user_index: Option<u8>,
+    /// BMI as computed by the scale.
     pub bmi: Option<f64>,
+    /// Height in metres as stored on the scale.
     pub height_m: Option<f64>,
 }
 
-/// Decoded Body Composition ScaleReading (0x2A9C). Masses are in kg.
+/// Decoded Body Composition Measurement (0x2A9C). Masses are in kg.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BodyCompositionPacket {
     pub body_fat_pct: f64,
@@ -183,7 +194,13 @@ pub fn parse_weight(data: &[u8]) -> Result<WeightPacket, ParseError> {
     let mut r = Reader::new(data);
     let flags = r.u8()?;
     let imperial = flags & 0x01 != 0;
-    let weight_kg = mass_kg(r.u16()?, imperial);
+    let raw = r.u16()?;
+    let unsuccessful = raw == MEASUREMENT_UNSUCCESSFUL;
+    let weight_kg = if unsuccessful {
+        0.0
+    } else {
+        mass_kg(raw, imperial)
+    };
     let timestamp = if flags & 0x02 != 0 {
         r.date_time()?
     } else {
@@ -209,6 +226,7 @@ pub fn parse_weight(data: &[u8]) -> Result<WeightPacket, ParseError> {
     };
     Ok(WeightPacket {
         weight_kg,
+        unsuccessful,
         timestamp,
         user_index,
         bmi,
@@ -221,7 +239,11 @@ pub fn parse_body_composition(data: &[u8]) -> Result<BodyCompositionPacket, Pars
     let flags = r.u16()?;
     let imperial = flags & 0x0001 != 0;
     let mut p = BodyCompositionPacket {
-        body_fat_pct: r.u16()? as f64 * 0.1,
+        body_fat_pct: match r.u16()? {
+            // "Measurement Unsuccessful": treat like "no analysis".
+            MEASUREMENT_UNSUCCESSFUL => 0.0,
+            raw => raw as f64 * 0.1,
+        },
         ..Default::default()
     };
     let mass = |r: &mut Reader| r.u16().map(|v| mass_kg(v, imperial));
@@ -271,8 +293,10 @@ pub fn parse_ucp_response(data: &[u8]) -> Result<Option<UcpResponse>, ParseError
     }
     let request_opcode = r.u8()?;
     let result = UcpResult::from(r.u8()?);
+    // Present only on a successful registration. A scale that omits it is handled by the
+    // session (registration cannot complete without a slot index).
     let user_index = if request_opcode == UCP_OP_REGISTER_NEW_USER && result == UcpResult::Success {
-        Some(r.u8()?)
+        data.get(3).copied()
     } else {
         None
     };
@@ -379,5 +403,114 @@ mod tests {
         let r = parse_ucp_response(&[0x20, 0x02, 0x05]).unwrap().unwrap();
         assert_eq!(r.result, UcpResult::UserNotAuthorized);
         assert_eq!(parse_ucp_response(&[0x01, 0x02]).unwrap(), None);
+    }
+    #[test]
+    fn weight_measurement_unsuccessful() {
+        // Weight 0xFFFF = "Measurement Unsuccessful"; must not become 327.675 kg.
+        let w = parse_weight(&[0x00, 0xFF, 0xFF]).unwrap();
+        assert!(w.unsuccessful);
+        assert_eq!(w.weight_kg, 0.0);
+        let w = parse_weight(&[0x00, 0xFE, 0xFF]).unwrap();
+        assert!(!w.unsuccessful);
+        assert!(close(w.weight_kg, 327.67));
+    }
+
+    #[test]
+    fn body_fat_measurement_unsuccessful_means_no_analysis() {
+        let c = parse_body_composition(&[0x00, 0x00, 0xFF, 0xFF]).unwrap();
+        assert_eq!(c.body_fat_pct, 0.0);
+    }
+
+    #[test]
+    fn body_comp_imperial_masses_and_own_weight() {
+        // flags: imperial(0x0001) | soft lean(0x0080) | water(0x0100) | weight(0x0400)
+        // fat 20.0 %, soft lean 120.00 lb, water 90.00 lb, weight 176.00 lb
+        let c =
+            parse_body_composition(&[0x81, 0x05, 0xC8, 0x00, 0xE0, 0x2E, 0x28, 0x23, 0xC0, 0x44])
+                .unwrap();
+        assert!(close(c.body_fat_pct, 20.0));
+        assert!(close(c.soft_lean_mass_kg.unwrap(), 54.43));
+        assert!(close(c.body_water_mass_kg.unwrap(), 40.82));
+        assert!(close(c.weight_kg.unwrap(), 79.83));
+    }
+
+    #[test]
+    fn body_comp_all_optional_fields() {
+        // Every flag bit 0x0002..0x0800 set; fields in spec order.
+        let mut d = vec![0xFE, 0x1F, 0xAD, 0x00]; // flags incl. multi-packet, fat 17.3
+        d.extend([0xEA, 0x07, 12, 8, 7, 30, 0]); // 2026-12-08 07:30:00
+        d.push(3); // user
+        d.extend(7507u16.to_le_bytes()); // BMR kJ
+        d.extend(413u16.to_le_bytes()); // muscle 41.3 %
+        d.extend(6000u16.to_le_bytes()); // muscle mass 30 kg
+        d.extend(13266u16.to_le_bytes()); // fat-free 66.33 kg
+        d.extend(12580u16.to_le_bytes()); // soft lean 62.9 kg
+        d.extend(9580u16.to_le_bytes()); // water 47.9 kg
+        d.extend(8440u16.to_le_bytes()); // impedance 844.0
+        d.extend(16040u16.to_le_bytes()); // weight 80.2 kg
+        d.extend(1850u16.to_le_bytes()); // height raw
+        let c = parse_body_composition(&d).unwrap();
+        assert_eq!(c.user_index, Some(3));
+        assert_eq!(c.timestamp.unwrap().day, 8);
+        assert!(close(c.muscle_mass_kg.unwrap(), 30.0));
+        assert!(close(c.fat_free_mass_kg.unwrap(), 66.33));
+        assert!(close(c.weight_kg.unwrap(), 80.2));
+        assert_eq!(c.height_raw, Some(1850));
+        assert!(c.multi_packet);
+    }
+
+    #[test]
+    fn calendar_edge_cases() {
+        let ts = |y: u16, m: u8, d: u8, h: u8| {
+            let y = y.to_le_bytes();
+            parse_weight(&[0x02, 0xA4, 0x38, y[0], y[1], m, d, h, 0, 0])
+                .unwrap()
+                .timestamp
+        };
+        assert!(ts(2024, 2, 29, 12).is_some(), "leap day");
+        assert!(ts(2025, 2, 29, 12).is_none(), "no leap day");
+        assert!(ts(2000, 2, 29, 12).is_some(), "400-year rule");
+        assert!(ts(2100, 2, 29, 12).is_none(), "100-year rule");
+        assert!(ts(2026, 4, 31, 12).is_none());
+        assert!(ts(2026, 13, 1, 12).is_none());
+        assert!(ts(2026, 12, 31, 23).is_some());
+        assert!(ts(2026, 12, 31, 24).is_none());
+    }
+
+    /// No input may panic: every prefix of real packets and some junk is either parsed
+    /// or rejected with an error.
+    #[test]
+    fn never_panics_on_truncated_or_junk_input() {
+        let samples = [
+            hex(BF500_WEIGHT),
+            hex(BF500_COMP),
+            vec![0xFF; 40],
+            vec![0x00; 40],
+            vec![0x20, 0x01, 0x01, 0x07],
+        ];
+        for s in &samples {
+            for n in 0..=s.len() {
+                let _ = parse_weight(&s[..n]);
+                let _ = parse_body_composition(&s[..n]);
+                let _ = parse_ucp_response(&s[..n]);
+            }
+        }
+        assert!(parse_weight(&[]).is_err());
+        assert!(parse_body_composition(&[0x00]).is_err());
+        assert!(parse_ucp_response(&[]).is_err());
+        assert!(parse_ucp_response(&[0x20, 0x02]).is_err());
+    }
+
+    #[test]
+    fn register_success_without_index_parses_as_none() {
+        let r = parse_ucp_response(&[0x20, 0x01, 0x01]).unwrap().unwrap();
+        assert_eq!(r.result, UcpResult::Success);
+        assert_eq!(r.user_index, None);
+    }
+
+    #[test]
+    fn ucp_unknown_result_code() {
+        let r = parse_ucp_response(&[0x20, 0x02, 0x42]).unwrap().unwrap();
+        assert_eq!(r.result, UcpResult::Other { code: 0x42 });
     }
 }
